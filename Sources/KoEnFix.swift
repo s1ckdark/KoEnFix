@@ -662,8 +662,11 @@ enum TypoDetector {
     static func shouldAutoConvertEnToKo(
         sim: SimulationResult,
         mode: AutoConvertMode,
-        learned: LearnedEnToKo? = nil
+        learned: LearnedEnToKo? = nil,
+        isExcluded: Bool = false
     ) -> Bool {
+        // A word the user excluded is never converted, whatever else says so.
+        if isExcluded { return false }
         // Only active in Aggressive mode (in Conservative mode, user converts En->Ko with Shift+Space)
         guard mode == .aggressive else { return false }
         // A correction the user already made outranks the heuristic.
@@ -1215,6 +1218,13 @@ struct LearnedEnToKoList {
         reject.removeAll()
     }
 
+    /// Drops the word from both lists, ignoring case.
+    mutating func forget(_ english: String) {
+        let key = english.lowercased()
+        accept.removeAll { $0.lowercased() == key }
+        reject.removeAll { $0.lowercased() == key }
+    }
+
     static func loadFromDefaults() -> LearnedEnToKoList {
         var list = LearnedEnToKoList()
         list.accept = UserDefaults.standard.stringArray(forKey: acceptDefaultsKey) ?? []
@@ -1225,6 +1235,66 @@ struct LearnedEnToKoList {
     func saveToDefaults() {
         UserDefaults.standard.set(accept, forKey: Self.acceptDefaultsKey)
         UserDefaults.standard.set(reject, forKey: Self.rejectDefaultsKey)
+    }
+}
+
+// MARK: - English words the user never wants converted to Korean
+
+struct ExcludedEnglishList {
+    static let defaultsKey = "excludedEnglish"
+
+    /// Lowercase, most recently added first.
+    private(set) var words: [String] = []
+
+    func contains(_ english: String) -> Bool {
+        return words.contains(english.lowercased())
+    }
+
+    mutating func add(_ english: String) {
+        let word = english.lowercased()
+        guard !word.isEmpty else { return }
+        words.removeAll { $0 == word }
+        words.insert(word, at: 0)
+    }
+
+    mutating func remove(_ english: String) {
+        let word = english.lowercased()
+        words.removeAll { $0 == word }
+    }
+
+    /// Splits on whitespace and commas. Letter-only tokens are valid (lowercased, deduped in first-seen
+    /// order); anything else is returned as typed.
+    static func parseInput(_ text: String) -> (valid: [String], invalid: [String]) {
+        var valid: [String] = []
+        var invalid: [String] = []
+        let tokens = text.split { $0 == "," || $0.isWhitespace }.map(String.init)
+        for token in tokens {
+            if token.unicodeScalars.allSatisfy({ ($0.value >= 0x41 && $0.value <= 0x5A) || ($0.value >= 0x61 && $0.value <= 0x7A) }) {
+                let word = token.lowercased()
+                if !valid.contains(word) { valid.append(word) }
+            } else {
+                invalid.append(token)
+            }
+        }
+        return (valid, invalid)
+    }
+
+    /// Rebuilds a stored list through `add`, so values written outside the app are lowercased and deduped.
+    /// `stored` is newest first, so it is fed in reverse to keep that order.
+    static func normalized(_ stored: [String]) -> ExcludedEnglishList {
+        var list = ExcludedEnglishList()
+        for word in stored.reversed() {
+            list.add(word)
+        }
+        return list
+    }
+
+    static func loadFromDefaults() -> ExcludedEnglishList {
+        return normalized(UserDefaults.standard.stringArray(forKey: defaultsKey) ?? [])
+    }
+
+    func saveToDefaults() {
+        UserDefaults.standard.set(words, forKey: Self.defaultsKey)
     }
 }
 
@@ -1340,6 +1410,9 @@ final class KoEnFixEngine {
 
     private(set) var recentConversions: [String] = []
     private(set) var learnedList = LearnedEnToKoList()
+    private(set) var excludedList = ExcludedEnglishList()
+    /// True while the app's own text-entry dialog is open, so typing there is never converted. Not persisted.
+    var isSuspendedForTextEntry = false
     var onStateChange: (() -> Void)?
 
     private let buffer = WordBuffer()
@@ -1382,6 +1455,7 @@ final class KoEnFixEngine {
             switchToEnglishOnCtrlCombo = UserDefaults.standard.bool(forKey: "switchToEnglishOnCtrlCombo")
         }
         learnedList = LearnedEnToKoList.loadFromDefaults()
+        excludedList = ExcludedEnglishList.loadFromDefaults()
     }
 
     /// Starts a replacement. `replayAfter` is queued first, so a combo the tap swallowed on
@@ -1426,6 +1500,22 @@ final class KoEnFixEngine {
     func clearLearnedWords() {
         learnedList.clear()
         learnedList.saveToDefaults()
+        onStateChange?()
+    }
+
+    func addExcludedWords(_ words: [String]) {
+        for word in words {
+            excludedList.add(word)
+            learnedList.forget(word)
+        }
+        excludedList.saveToDefaults()
+        learnedList.saveToDefaults()
+        onStateChange?()
+    }
+
+    func removeExcludedWord(_ word: String) {
+        excludedList.remove(word)
+        excludedList.saveToDefaults()
         onStateChange?()
     }
 
@@ -1533,6 +1623,11 @@ final class KoEnFixEngine {
         if userData != REPLAY_EVENT_TAG &&
            isReplacing &&
            event.getIntegerValueField(.eventSourceUnixProcessID) == selfPID {
+            return Unmanaged.passRetained(event)
+        }
+
+        if isSuspendedForTextEntry {
+            resetTracking()
             return Unmanaged.passRetained(event)
         }
 
@@ -1663,6 +1758,11 @@ final class KoEnFixEngine {
                 return nil
             }
             resetTracking()
+            if !inKorean && excludedList.contains(sim.englishText) {
+                // Excluded English word: only switch the input source, and learn nothing.
+                performInputSourceToggle(currentlyKorean: false)
+                return nil
+            }
             if inKorean {
                 // Broken jamo only (스ㅕㅌ, ㅣㄴ, 치명ㄷ).
                 performReplacement(
@@ -1690,8 +1790,9 @@ final class KoEnFixEngine {
         if let last = lastWordBeforeSpace {
             let sim = last.sim
             let finishedKorean = last.wasKorean && !TypoDetector.shouldManualConvertKoToEn(sim: sim)
+            let excludedEnglish = !last.wasKorean && excludedList.contains(sim.englishText)
             lastWordBeforeSpace = nil
-            if !finishedKorean {
+            if !finishedKorean && !excludedEnglish {
                 if last.wasKorean {
                     // Since Space was already processed by the app, the Korean syllable was already committed!
                     let deleteCount = sim.committedKoreanCharCount + 1 // +1 for trailing Space
@@ -1717,7 +1818,7 @@ final class KoEnFixEngine {
                 }
                 return nil // Consume Shift+Space
             }
-            // Finished Hangul is already committed. Leave the word and toggle the IME below.
+            // Finished Hangul or an excluded English word stays. Leave the word and toggle the IME below.
         }
 
         // Case 3: Buffer is empty -> reliably toggle Korean/English IME
@@ -1781,7 +1882,8 @@ final class KoEnFixEngine {
         if !inKorean && TypoDetector.shouldAutoConvertEnToKo(
             sim: sim,
             mode: mode,
-            learned: learnedList.lookup(sim.englishText)
+            learned: learnedList.lookup(sim.englishText),
+            isExcluded: excludedList.contains(sim.englishText)
         ) {
             lastWordBeforeSpace = nil
             // Korean syllables plus the trailing terminator we insert.
@@ -2295,6 +2397,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
+        let excludedItem = NSMenuItem(title: "제외할 영문", action: nil, keyEquivalent: "")
+        let excludedMenu = NSMenu()
+        let addExcludedItem = NSMenuItem(title: "단어 추가…", action: #selector(promptExcludedWords), keyEquivalent: "")
+        addExcludedItem.target = self
+        excludedMenu.addItem(addExcludedItem)
+        excludedMenu.addItem(NSMenuItem.separator())
+        if engine.excludedList.words.isEmpty {
+            let emptyItem = NSMenuItem(title: "(없음)", action: nil, keyEquivalent: "")
+            emptyItem.isEnabled = false
+            excludedMenu.addItem(emptyItem)
+        } else {
+            for word in engine.excludedList.words {
+                let item = NSMenuItem(title: word, action: #selector(removeExcludedWord(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = word
+                item.toolTip = "누르면 제외 목록에서 뺍니다"
+                excludedMenu.addItem(item)
+            }
+        }
+        excludedItem.submenu = excludedMenu
+        menu.addItem(excludedItem)
+
+        menu.addItem(NSMenuItem.separator())
+
         appendLearnedMenu(menu, title: "Space로 바꿀 영문", words: engine.learnedList.accept)
         appendLearnedMenu(menu, title: "그대로 둘 영문", words: engine.learnedList.reject)
         if !engine.learnedList.accept.isEmpty || !engine.learnedList.reject.isEmpty {
@@ -2350,6 +2476,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             more.isEnabled = false
             menu.addItem(more)
         }
+    }
+
+    @objc private func promptExcludedWords() {
+        NSApp.activate(ignoringOtherApps: true)
+        InputSourceManager.switchToEnglish()
+        let engine = KoEnFixEngine.shared
+        engine.isSuspendedForTextEntry = true
+        defer { engine.isSuspendedForTextEntry = false }
+
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+        let alert = NSAlert()
+        alert.messageText = "제외할 영문 추가"
+        alert.informativeText = "공백이나 쉼표로 여러 단어를 넣을 수 있습니다. 영문자만 받습니다."
+        alert.accessoryView = field
+        alert.addButton(withTitle: "추가")
+        alert.addButton(withTitle: "취소").keyEquivalent = "\u{1b}"
+        alert.window.initialFirstResponder = field
+
+        while alert.runModal() == .alertFirstButtonReturn {
+            let parsed = ExcludedEnglishList.parseInput(field.stringValue)
+            if !parsed.invalid.isEmpty {
+                alert.informativeText = "영문자만 넣을 수 있습니다: " + parsed.invalid.joined(separator: ", ")
+                continue
+            }
+            if !parsed.valid.isEmpty {
+                engine.addExcludedWords(parsed.valid)
+            }
+            return
+        }
+    }
+
+    @objc private func removeExcludedWord(_ sender: NSMenuItem) {
+        guard let word = sender.representedObject as? String else { return }
+        KoEnFixEngine.shared.removeExcludedWord(word)
     }
 
     @objc private func clearLearnedWords() {
@@ -2877,6 +3037,59 @@ func runSelfTests() -> Int32 {
         expect(!engine.holdKeyWhileReplacing(typed), "Once the replacement ends no key is held")
         engine.beginReplacing()
         expect(engine.finishReplacingAndTakeDeferredKeys().isEmpty, "A replacement without a trigger replays nothing")
+    }
+
+    // 11. Excluded English words never become Korean, whatever the learned lists say.
+    do {
+        let parsed = ExcludedEnglishList.parseInput("db, PR  ssh\nDB")
+        expect(parsed.valid == ["db", "pr", "ssh"], "Input splits on spaces, commas and newlines, lowercases, dedups")
+        expect(parsed.invalid.isEmpty, "Letter-only input has no invalid tokens")
+        let mixed = ExcludedEnglishList.parseInput("유 db2 db")
+        expect(mixed.valid == ["db"] && mixed.invalid == ["유", "db2"], "Hangul and digits are reported, not added")
+        let blank = ExcludedEnglishList.parseInput("  ,  ")
+        expect(blank.valid.isEmpty && blank.invalid.isEmpty, "Blank input adds nothing and reports nothing")
+
+        var excluded = ExcludedEnglishList()
+        excluded.add("DB")
+        expect(excluded.words == ["db"], "Excluded words are stored lowercased")
+        expect(excluded.contains("db") && excluded.contains("Db") && excluded.contains("DB"), "Exclusion ignores case")
+        expect(!excluded.contains("dbx"), "Only the whole word is excluded")
+        excluded.add("pr")
+        excluded.add("db")
+        expect(excluded.words == ["db", "pr"], "Adding again moves the word to the top without a duplicate")
+        excluded.add("")
+        expect(excluded.words == ["db", "pr"], "An empty word is ignored")
+        excluded.remove("DB")
+        expect(excluded.words == ["pr"], "Removal ignores case")
+
+        var list = LearnedEnToKoList()
+        list.rememberAccept("work")
+        list.rememberAccept("db")
+        list.rememberReject("DB")
+        list.forget("db")
+        expect(list.accept == ["work"] && list.reject.isEmpty, "Excluding a word forgets it in both learned lists, any case")
+
+        let db = HangulAutomata.simulate(HangulAutomata.strokes(fromEnglish: "db")!)
+        expect(
+            TypoDetector.shouldAutoConvertEnToKo(sim: db, mode: .aggressive, learned: .accept),
+            "A learned 'db' converts on Space (the reported bug)"
+        )
+        expect(
+            !TypoDetector.shouldAutoConvertEnToKo(sim: db, mode: .aggressive, learned: .accept, isExcluded: true),
+            "Exclusion outranks a learned accept"
+        )
+        let hello = HangulAutomata.simulate(HangulAutomata.strokes(fromEnglish: "dkssud")!)
+        expect(
+            !TypoDetector.shouldAutoConvertEnToKo(sim: hello, mode: .aggressive, isExcluded: true),
+            "Exclusion outranks the heuristic"
+        )
+        expect(
+            TypoDetector.shouldAutoConvertEnToKo(sim: hello, mode: .aggressive),
+            "Words not excluded still convert"
+        )
+        let loaded = ExcludedEnglishList.normalized(["DB", "pr", "db", ""])
+        expect(loaded.words == ["db", "pr"], "Stored words load lowercased, deduped, newest first, without blanks")
+        expect(loaded.contains("db"), "A word stored in another case is still excluded after loading")
     }
 
     if failures == 0 {
